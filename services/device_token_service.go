@@ -161,7 +161,11 @@ func (s DeviceTokenService) CreateToken(deviceGuid string, req CreateDeviceToken
 			DeviceGuid:     deviceGuid,
 		}
 	}
-	row.Token = token
+	encryptedToken, err := utils.EncryptSecret(token)
+	if err != nil {
+		return nil, err
+	}
+	row.Token = encryptedToken
 	row.TokenHash = utils.HashToken(token)
 	row.Name = name
 	row.Status = domains.DeviceTokenStatusEnabled
@@ -191,7 +195,37 @@ func (s DeviceTokenService) EnabledTokenResult(deviceGuid string) (*DeviceTokenR
 	if strings.TrimSpace(row.Token) == "" {
 		return nil, errors.New("device token unavailable")
 	}
-	return &DeviceTokenResult{Token: row.Token, Item: row}, nil
+	plainToken, err := utils.DecryptSecret(row.Token)
+	if err != nil {
+		return nil, err
+	}
+	return &DeviceTokenResult{Token: plainToken, Item: row}, nil
+}
+
+// MigratePlaintextTokens encrypts any legacy unencrypted device tokens at rest.
+func (s DeviceTokenService) MigratePlaintextTokens() (int, error) {
+	if s.DB() == nil {
+		return 0, nil
+	}
+	var rows []domains.DeviceToken
+	if err := s.DB().Where("token <> ''").Find(&rows).Error; err != nil {
+		return 0, err
+	}
+	migrated := 0
+	for _, row := range rows {
+		if utils.IsEncryptedSecret(row.Token) {
+			continue
+		}
+		encrypted, err := utils.EncryptSecret(row.Token)
+		if err != nil {
+			return migrated, err
+		}
+		if err := s.DB().Model(&domains.DeviceToken{}).Where("guid = ?", row.Guid).Update("token", encrypted).Error; err != nil {
+			return migrated, err
+		}
+		migrated++
+	}
+	return migrated, nil
 }
 
 func (s DeviceTokenService) Rotate(deviceGuid, tokenGuid string) (*DeviceTokenResult, error) {

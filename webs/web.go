@@ -3,10 +3,14 @@ package webs
 import (
 	"archive/zip"
 	"bytes"
+	"compress/gzip"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"net/http"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -27,6 +31,30 @@ var fileContentTypeMap = map[string]string{
 	".htm":      "text/html; charset=utf-8",
 	".txt":      "text/plain; charset=utf-8",
 	".wasm":     "application/wasm",
+	".xml":      "application/xml",
+}
+
+var compressibleExtensions = map[string]bool{
+	".js":   true,
+	".mjs":  true,
+	".css":  true,
+	".html": true,
+	".htm":  true,
+	".svg":  true,
+	".json": true,
+	".txt":  true,
+	".wasm": true,
+	".xml":  true,
+}
+
+var hashedAssetPattern = regexp.MustCompile(`-[A-Za-z0-9]{8,}\.(?:js|mjs|css)$`)
+
+type staticAsset struct {
+	contentType  string
+	cacheControl string
+	etag         string
+	raw          []byte
+	gzipped      []byte
 }
 
 func InitStatic(engine *gin.Engine) error {
@@ -35,23 +63,18 @@ func InitStatic(engine *gin.Engine) error {
 		if !ok {
 			panic("navmesh-web/browser/index.html 文件不存在")
 		}
+		indexAsset := buildStaticAsset("index.html", indexHTML)
 
 		for fileKey, fileBytes := range fileMap {
-			fileKey := fileKey
-			fileBytes := fileBytes
 			ginStaticFilePath := strings.TrimPrefix(fileKey, "navmesh-web/browser/")
 			if ginStaticFilePath == "" {
 				continue
 			}
-			engine.GET(ginStaticFilePath,
-				cacheControlMiddleware(),
-				serveFileHandler(fileKey, fileBytes),
-			)
+			asset := buildStaticAsset(ginStaticFilePath, fileBytes)
+			engine.GET(ginStaticFilePath, serveAssetHandler(asset))
 		}
 
-		engine.NoRoute(func(c *gin.Context) {
-			c.Data(http.StatusOK, "text/html; charset=utf-8", indexHTML)
-		})
+		engine.NoRoute(serveAssetHandler(indexAsset))
 	})
 }
 
@@ -63,6 +86,12 @@ func StaticFile(zipFile []byte, callback func(fileMap map[string][]byte)) error 
 	}
 
 	for _, file := range zipReader.File {
+		if file.FileInfo().IsDir() {
+			continue
+		}
+		if strings.HasPrefix(file.Name, "__MACOSX/") || strings.HasSuffix(file.Name, "/.DS_Store") || file.Name == ".DS_Store" {
+			continue
+		}
 		open, err := file.Open()
 		if err != nil {
 			return fmt.Errorf("打开文件 %s 失败: %w", file.Name, err)
@@ -81,17 +110,101 @@ func StaticFile(zipFile []byte, callback func(fileMap map[string][]byte)) error 
 	return nil
 }
 
-func cacheControlMiddleware() gin.HandlerFunc {
+func buildStaticAsset(path string, raw []byte) staticAsset {
+	sum := sha256.Sum256(raw)
+	asset := staticAsset{
+		contentType:  MatchFile(path),
+		cacheControl: cacheControlForAsset(path),
+		etag:         `"` + hex.EncodeToString(sum[:8]) + `"`,
+		raw:          raw,
+	}
+	ext := strings.ToLower(filepath.Ext(path))
+	if compressibleExtensions[ext] && len(raw) >= 256 {
+		if gz, ok := compressGzip(raw); ok && len(gz) < len(raw) {
+			asset.gzipped = gz
+		}
+	}
+	return asset
+}
+
+func cacheControlForAsset(path string) string {
+	base := strings.ToLower(filepath.Base(path))
+	if base == "index.html" || strings.HasSuffix(base, ".html") || strings.HasSuffix(base, ".htm") {
+		return "no-cache"
+	}
+	if hashedAssetPattern.MatchString(base) {
+		return "public, max-age=31536000, immutable"
+	}
+	return "public, max-age=86400"
+}
+
+func compressGzip(data []byte) ([]byte, bool) {
+	var buf bytes.Buffer
+	writer, err := gzip.NewWriterLevel(&buf, gzip.BestCompression)
+	if err != nil {
+		return nil, false
+	}
+	if _, err := writer.Write(data); err != nil {
+		_ = writer.Close()
+		return nil, false
+	}
+	if err := writer.Close(); err != nil {
+		return nil, false
+	}
+	return buf.Bytes(), true
+}
+
+func serveAssetHandler(asset staticAsset) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		c.Writer.Header().Set("Cache-Control", "public, max-age=86400")
-		c.Next()
+		c.Header("Cache-Control", asset.cacheControl)
+		c.Header("ETag", asset.etag)
+		c.Header("Vary", "Accept-Encoding")
+		if etagMatches(c.GetHeader("If-None-Match"), asset.etag) {
+			c.Status(http.StatusNotModified)
+			return
+		}
+		if len(asset.gzipped) > 0 && acceptsGzip(c.GetHeader("Accept-Encoding")) {
+			c.Header("Content-Encoding", "gzip")
+			c.Data(http.StatusOK, asset.contentType, asset.gzipped)
+			return
+		}
+		c.Data(http.StatusOK, asset.contentType, asset.raw)
 	}
 }
 
-func serveFileHandler(fileKey string, fileBytes []byte) gin.HandlerFunc {
-	return func(c *gin.Context) {
-		c.Data(http.StatusOK, MatchFile(fileKey), fileBytes)
+func acceptsGzip(header string) bool {
+	for _, part := range strings.Split(header, ",") {
+		encoding := strings.TrimSpace(part)
+		name, params, hasParams := strings.Cut(encoding, ";")
+		if !strings.EqualFold(strings.TrimSpace(name), "gzip") {
+			continue
+		}
+		if !hasParams {
+			return true
+		}
+		if !strings.Contains(strings.ReplaceAll(strings.ToLower(params), " ", ""), "q=0") ||
+			strings.Contains(strings.ReplaceAll(strings.ToLower(params), " ", ""), "q=0.") {
+			return true
+		}
 	}
+	return false
+}
+
+func etagMatches(ifNoneMatch, etag string) bool {
+	ifNoneMatch = strings.TrimSpace(ifNoneMatch)
+	if ifNoneMatch == "" || etag == "" {
+		return false
+	}
+	if ifNoneMatch == "*" {
+		return true
+	}
+	for _, candidate := range strings.Split(ifNoneMatch, ",") {
+		cleaned := strings.TrimPrefix(strings.TrimSpace(candidate), "W/")
+		if cleaned == etag {
+			return true
+		}
+	}
+	return false
 }
 
 func MatchFile(fileName string) string {

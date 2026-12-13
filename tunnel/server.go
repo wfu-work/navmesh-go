@@ -3,50 +3,82 @@ package tunnel
 import (
 	"bufio"
 	"context"
-	"crypto/rand"
-	"crypto/rsa"
 	"crypto/tls"
-	"crypto/x509"
-	"encoding/json"
-	"encoding/pem"
 	"errors"
 	"io"
-	"math/big"
 	"net"
 	"strings"
 	"sync"
 	"time"
 
+	"navmesh-go/domains"
 	"navmesh-go/services"
 
+	"github.com/hashicorp/yamux"
 	"github.com/quic-go/quic-go"
 	"github.com/wfu-work/nav-common-go-lib/global"
 	"go.uber.org/zap"
 )
 
+type ServerOptions struct {
+	TLS                   TLSOptions
+	AllowPlaintextTCP     bool
+	AllowPlaintextTCPFunc func() bool
+}
+
 type Server struct {
-	addr     string
-	manager  *Manager
-	listener *quic.Listener
-	tcpLn    net.Listener
-	cancel   context.CancelFunc
-	wg       sync.WaitGroup
+	addr            string
+	manager         *Manager
+	opts            ServerOptions
+	quicTLSConfig   *tls.Config
+	tcpTLSConfig    *tls.Config
+	certFingerprint string
+	listener        *quic.Listener
+	tcpLn           net.Listener
+	cancel          context.CancelFunc
+	wg              sync.WaitGroup
 }
 
 func NewServer(addr string, manager *Manager) *Server {
+	return NewServerWithOptions(addr, manager, ServerOptions{})
+}
+
+func NewServerWithOptions(addr string, manager *Manager, opts ServerOptions) *Server {
 	if strings.TrimSpace(addr) == "" {
 		addr = ":3008"
 	}
 	if manager == nil {
 		manager = DefaultManager
 	}
-	return &Server{addr: addr, manager: manager}
+	return &Server{addr: addr, manager: manager, opts: opts}
+}
+
+func (s *Server) CertFingerprint() string {
+	return s.certFingerprint
+}
+
+func (s *Server) Addr() string {
+	if s.tcpLn != nil {
+		return s.tcpLn.Addr().String()
+	}
+	if s.listener != nil {
+		return s.listener.Addr().String()
+	}
+	return s.addr
 }
 
 func (s *Server) Start() error {
+	cert, fp, err := LoadOrCreateServerCertificate(s.opts.TLS)
+	if err != nil {
+		return err
+	}
+	s.quicTLSConfig, s.tcpTLSConfig = BuildServerTLSConfigs(cert)
+	s.certFingerprint = fp
+	setCurrentCertFingerprint(fp)
+
 	ctx, cancel := context.WithCancel(context.Background())
 	s.cancel = cancel
-	listener, err := quic.ListenAddr(s.addr, generateTLSConfig(), NewQUICConfig(30*time.Second))
+	listener, err := quic.ListenAddr(s.addr, s.quicTLSConfig, NewQUICConfig(30*time.Second))
 	if err != nil {
 		return err
 	}
@@ -61,7 +93,14 @@ func (s *Server) Start() error {
 	go s.acceptLoop(ctx)
 	s.wg.Add(1)
 	go s.acceptTCPLoop(ctx)
-	global.NAV_LOG.Info("navmesh quic tunnel server started", zap.String("addr", s.addr))
+	if global.NAV_LOG != nil {
+		global.NAV_LOG.Info(
+			"navmesh tunnel server started",
+			zap.String("addr", s.addr),
+			zap.String("tlsFingerprint", fp),
+			zap.Bool("allowPlaintextTCP", s.opts.AllowPlaintextTCP),
+		)
+	}
 	return nil
 }
 
@@ -182,10 +221,14 @@ func (s *Server) handleConnection(ctx context.Context, conn *quic.Conn) {
 	}
 }
 
-func (s *Server) handleTCPConnection(ctx context.Context, conn net.Conn) {
-	reader := bufio.NewReader(conn)
+func (s *Server) handleTCPConnection(ctx context.Context, rawConn net.Conn) {
+	conn, err := s.negotiateTCPTransport(ctx, rawConn)
+	if err != nil {
+		_ = rawConn.Close()
+		return
+	}
 	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
-	frame, err := readFrameFromReader(reader)
+	frame, wrapped, err := ReadFrameAndWrap(conn)
 	if err != nil || frame.Type != FrameTypeHello {
 		_ = writeFrameToWriter(conn, Frame{Type: FrameTypeError, OK: false, Message: "hello required"})
 		_ = conn.Close()
@@ -203,12 +246,16 @@ func (s *Server) handleTCPConnection(ctx context.Context, conn net.Conn) {
 		frame.ClientVersion,
 	)
 	if err != nil {
-		_ = writeFrameToWriter(conn, Frame{Type: FrameTypeError, OK: false, Message: err.Error()})
-		_ = conn.Close()
+		_ = writeFrameToWriter(wrapped, Frame{Type: FrameTypeError, OK: false, Message: err.Error()})
+		_ = wrapped.Close()
+		return
+	}
+	if frame.Role == RoleMux {
+		s.serveTCPMuxConnection(ctx, *device, wrapped, conn.RemoteAddr().String())
 		return
 	}
 	s.manager.RegisterTCP(*device, conn, frame.Role)
-	_ = writeFrameToWriter(conn, Frame{Type: FrameTypeHelloAck, OK: true, DeviceGuid: device.Guid, SnCode: device.Sncode})
+	_ = writeFrameToWriter(wrapped, Frame{Type: FrameTypeHelloAck, OK: true, DeviceGuid: device.Guid, SnCode: device.Sncode})
 	if frame.Role == RoleData {
 		return
 	}
@@ -217,6 +264,7 @@ func (s *Server) handleTCPConnection(ctx context.Context, conn net.Conn) {
 			return
 		}
 	}()
+	reader := bufio.NewReader(wrapped)
 	for {
 		next, err := readFrameFromReader(reader)
 		if err != nil {
@@ -225,11 +273,134 @@ func (s *Server) handleTCPConnection(ctx context.Context, conn net.Conn) {
 		s.manager.Touch(device.Guid)
 		switch next.Type {
 		case FrameTypeHeartbeat, FrameTypePing:
-			_ = writeFrameToWriter(conn, Frame{Type: FrameTypePong, OK: true, RequestID: next.RequestID})
+			_ = writeFrameToWriter(wrapped, Frame{Type: FrameTypePong, OK: true, RequestID: next.RequestID})
 		default:
-			_ = writeFrameToWriter(conn, Frame{Type: FrameTypeError, OK: false, RequestID: next.RequestID, Message: "unsupported frame type"})
+			_ = writeFrameToWriter(wrapped, Frame{Type: FrameTypeError, OK: false, RequestID: next.RequestID, Message: "unsupported frame type"})
 		}
 	}
+}
+
+func (s *Server) serveTCPMuxConnection(ctx context.Context, device domains.Device, conn io.ReadWriteCloser, remoteAddr string) {
+	if err := writeFrameToWriter(conn, Frame{
+		Type:       FrameTypeHelloAck,
+		Role:       RoleMux,
+		Transport:  TransportTCP,
+		OK:         true,
+		DeviceGuid: device.Guid,
+		SnCode:     device.Sncode,
+	}); err != nil {
+		_ = conn.Close()
+		return
+	}
+	session, err := yamux.Server(conn, NewYamuxConfig(30*time.Second))
+	if err != nil {
+		_ = conn.Close()
+		return
+	}
+	s.manager.RegisterTCPMux(device, session, remoteAddr)
+	defer s.manager.UnregisterTCPMux(device.Guid, session)
+
+	stopClose := make(chan struct{})
+	defer close(stopClose)
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = session.Close()
+		case <-stopClose:
+		}
+	}()
+
+	for {
+		stream, err := session.AcceptStream()
+		if err != nil {
+			return
+		}
+		s.wg.Add(1)
+		go func(st *yamux.Stream) {
+			defer s.wg.Done()
+			s.handleMuxStream(device.Guid, st)
+		}(stream)
+	}
+}
+
+func (s *Server) handleMuxStream(deviceGuid string, stream *yamux.Stream) {
+	defer stream.Close()
+	_ = stream.SetDeadline(time.Now().Add(10 * time.Second))
+	frame, err := ReadFrame(stream)
+	if err != nil {
+		return
+	}
+	s.manager.Touch(deviceGuid)
+	switch frame.Type {
+	case FrameTypeHeartbeat, FrameTypePing:
+		_ = WriteFrame(stream, Frame{Type: FrameTypePong, OK: true, RequestID: frame.RequestID})
+	default:
+		_ = WriteFrame(stream, Frame{Type: FrameTypeError, OK: false, RequestID: frame.RequestID, Message: "unsupported frame type"})
+	}
+}
+
+func (s *Server) negotiateTCPTransport(ctx context.Context, rawConn net.Conn) (net.Conn, error) {
+	_ = rawConn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	var peek [2]byte
+	n, err := io.ReadFull(rawConn, peek[:])
+	_ = rawConn.SetReadDeadline(time.Time{})
+	if err != nil {
+		return nil, err
+	}
+	prefixed := &prefixConn{Conn: rawConn, prefix: peek[:n]}
+	if isTLSClientHello(peek[:n]) {
+		if s.tcpTLSConfig == nil {
+			return nil, errors.New("tcp tls not configured")
+		}
+		tlsConn := tls.Server(prefixed, s.tcpTLSConfig)
+		hsCtx, cancel := contextWithTimeout(ctx, 10*time.Second)
+		hsErr := tlsConn.HandshakeContext(hsCtx)
+		cancel()
+		if hsErr != nil {
+			if global.NAV_LOG != nil {
+				global.NAV_LOG.Warn("tcp tunnel tls handshake failed", zap.String("remoteAddr", rawConn.RemoteAddr().String()), zap.Error(hsErr))
+			}
+			_ = tlsConn.Close()
+			return nil, hsErr
+		}
+		return tlsConn, nil
+	}
+	if !s.allowPlaintextTCP() {
+		if global.NAV_LOG != nil {
+			global.NAV_LOG.Warn("rejected plaintext tcp tunnel connection; upgrade client to TLS or set tunnel_tcp_allow_plaintext=true during migration", zap.String("remoteAddr", rawConn.RemoteAddr().String()))
+		}
+		_ = writeFrameToWriter(rawConn, Frame{Type: FrameTypeError, OK: false, Message: "tls required for tcp tunnel"})
+		return nil, errors.New("plaintext tcp tunnel rejected")
+	}
+	if global.NAV_LOG != nil {
+		global.NAV_LOG.Warn("accepted legacy plaintext tcp tunnel connection", zap.String("remoteAddr", rawConn.RemoteAddr().String()))
+	}
+	return prefixed, nil
+}
+
+func (s *Server) allowPlaintextTCP() bool {
+	if s.opts.AllowPlaintextTCPFunc != nil {
+		return s.opts.AllowPlaintextTCPFunc()
+	}
+	return s.opts.AllowPlaintextTCP
+}
+
+func isTLSClientHello(header []byte) bool {
+	return len(header) >= 2 && header[0] == 0x16 && header[1] == 0x03
+}
+
+type prefixConn struct {
+	net.Conn
+	prefix []byte
+}
+
+func (c *prefixConn) Read(p []byte) (int, error) {
+	if len(c.prefix) > 0 {
+		n := copy(p, c.prefix)
+		c.prefix = c.prefix[n:]
+		return n, nil
+	}
+	return c.Conn.Read(p)
 }
 
 func (s *Server) handleStream(ctx context.Context, deviceGuid string, stream *quic.Stream) {
@@ -251,87 +422,17 @@ func (s *Server) handleStream(ctx context.Context, deviceGuid string, stream *qu
 }
 
 func readFrame(stream *quic.Stream) (Frame, error) {
-	return readFrameFromReader(stream)
+	return ReadFrame(stream)
 }
 
 func readFrameFromReader(r io.Reader) (Frame, error) {
-	line, err := readFrameLine(r)
-	if err != nil {
-		return Frame{}, err
-	}
-	var frame Frame
-	if err := json.Unmarshal(line, &frame); err != nil {
-		return Frame{}, err
-	}
-	return frame, nil
-}
-
-func readFrameLine(r io.Reader) ([]byte, error) {
-	if reader, ok := r.(*bufio.Reader); ok {
-		line, err := reader.ReadBytes('\n')
-		if len(line) > 64*1024 {
-			return nil, errors.New("frame too large")
-		}
-		return line, err
-	}
-	line := make([]byte, 0, 256)
-	buf := make([]byte, 1)
-	for {
-		n, err := r.Read(buf)
-		if n > 0 {
-			line = append(line, buf[0])
-			if buf[0] == '\n' {
-				return line, nil
-			}
-			if len(line) > 64*1024 {
-				return nil, errors.New("frame too large")
-			}
-		}
-		if err != nil {
-			return nil, err
-		}
-	}
+	return ReadFrame(r)
 }
 
 func writeFrame(stream *quic.Stream, frame Frame) error {
-	return writeFrameToWriter(stream, frame)
+	return WriteFrame(stream, frame)
 }
 
 func writeFrameToWriter(w io.Writer, frame Frame) error {
-	data, err := EncodeFrame(frame)
-	if err != nil {
-		return err
-	}
-	_, err = w.Write(data)
-	return err
-}
-
-func generateTLSConfig() *tls.Config {
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		panic(err)
-	}
-	template := x509.Certificate{
-		SerialNumber: big.NewInt(time.Now().UnixNano()),
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(365 * 24 * time.Hour),
-		KeyUsage:     x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		DNSNames:     []string{"navmesh-tunnel"},
-	}
-	derBytes, err := x509.CreateCertificate(rand.Reader, &template, &template, &key.PublicKey, key)
-	if err != nil {
-		panic(err)
-	}
-	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: derBytes})
-	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)})
-	cert, err := tls.X509KeyPair(certPEM, keyPEM)
-	if err != nil {
-		panic(err)
-	}
-	return &tls.Config{
-		Certificates: []tls.Certificate{cert},
-		NextProtos:   []string{"navmesh-quic"},
-		MinVersion:   tls.VersionTLS13,
-	}
+	return WriteFrame(w, frame)
 }

@@ -29,7 +29,7 @@ type deviceGroupCacheEntry struct {
 }
 
 var enabledDeviceGroupCache struct {
-	sync.Mutex
+	sync.RWMutex
 	items map[deviceGroupCacheKey]deviceGroupCacheEntry
 }
 
@@ -215,13 +215,13 @@ func (s GroupService) GetEnabled(guid string) (*domains.DeviceGroup, error) {
 	}
 	db := s.DB()
 	cacheKey := deviceGroupCacheKey{db: db, guid: guid}
-	enabledDeviceGroupCache.Lock()
+	enabledDeviceGroupCache.RLock()
 	if entry, ok := enabledDeviceGroupCache.items[cacheKey]; ok && time.Now().Before(entry.expiresAt) {
 		group := entry.group
-		enabledDeviceGroupCache.Unlock()
+		enabledDeviceGroupCache.RUnlock()
 		return &group, nil
 	}
-	enabledDeviceGroupCache.Unlock()
+	enabledDeviceGroupCache.RUnlock()
 	var row domains.DeviceGroup
 	if err := db.Where("(group_key = ? OR guid = ?) AND status = ?", guid, guid, int(domains.StatusEnabled)).First(&row).Error; err != nil {
 		return nil, errors.New("device group not found")

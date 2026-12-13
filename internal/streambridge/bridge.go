@@ -6,8 +6,21 @@ import (
 	"io"
 	"net"
 	"strings"
+	"sync"
 	"time"
 )
+
+const (
+	bridgeBufferSize           = 32 * 1024
+	maxDeadlineRefreshInterval = 2 * time.Second
+)
+
+var copyBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, bridgeBufferSize)
+		return &buf
+	},
+}
 
 // Bridge copies bytes in both directions until both sides finish. Each side
 // is closed in the direction it no longer needs, which preserves half-close
@@ -32,20 +45,38 @@ func Bridge(a io.ReadWriteCloser, b io.ReadWriteCloser, idleTimeout time.Duratio
 	return bCounter.n, aCounter.n
 }
 
-// CopyWithIdleDeadline copies src to dst and refreshes read/write deadlines
-// after every successful operation. A non-positive timeout disables deadline
-// handling and uses io.Copy directly.
+// CopyWithIdleDeadline copies src to dst using pooled 32KB buffers and
+// throttled read/write deadline refreshes to avoid excessive netpoll timer
+// churn under high-throughput streaming. A non-positive timeout disables
+// deadline handling.
 func CopyWithIdleDeadline(dst io.Writer, src io.Reader, idleTimeout time.Duration) (int64, error) {
+	bufPtr := copyBufPool.Get().(*[]byte)
+	defer copyBufPool.Put(bufPtr)
+	buf := *bufPtr
+
 	if idleTimeout <= 0 {
-		return io.Copy(dst, src)
+		return io.CopyBuffer(dst, src, buf)
 	}
-	buf := make([]byte, 32*1024)
-	var written int64
+
+	refreshInterval := deadlineRefreshInterval(idleTimeout)
+	var (
+		written           int64
+		lastReadDeadline  time.Time
+		lastWriteDeadline time.Time
+	)
 	for {
-		setReadDeadline(src, time.Now().Add(idleTimeout))
+		now := time.Now()
+		if lastReadDeadline.IsZero() || now.Sub(lastReadDeadline) >= refreshInterval {
+			setReadDeadline(src, now.Add(idleTimeout))
+			lastReadDeadline = now
+		}
 		nr, er := src.Read(buf)
 		if nr > 0 {
-			setWriteDeadline(dst, time.Now().Add(idleTimeout))
+			now = time.Now()
+			if lastWriteDeadline.IsZero() || now.Sub(lastWriteDeadline) >= refreshInterval {
+				setWriteDeadline(dst, now.Add(idleTimeout))
+				lastWriteDeadline = now
+			}
 			nw, ew := dst.Write(buf[:nr])
 			if nw > 0 {
 				written += int64(nw)
@@ -61,6 +92,17 @@ func CopyWithIdleDeadline(dst io.Writer, src io.Reader, idleTimeout time.Duratio
 			return written, er
 		}
 	}
+}
+
+func deadlineRefreshInterval(idleTimeout time.Duration) time.Duration {
+	step := idleTimeout / 4
+	if step > maxDeadlineRefreshInterval {
+		step = maxDeadlineRefreshInterval
+	}
+	if step <= 0 {
+		step = idleTimeout
+	}
+	return step
 }
 
 // NormalizeIP normalizes an IP literal while preserving the previous gateway

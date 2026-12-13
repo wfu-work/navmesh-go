@@ -26,6 +26,7 @@ func (t TunnelApi) RuntimeStats(c *gin.Context) {
 	}
 	response.Ok(gin.H{
 		"activeTunnels":  len(tunnel.DefaultManager.List()),
+		"tlsFingerprint": tunnel.CurrentCertFingerprint(),
 		"dirtyLiveness":  services.DefaultLivenessRegistry.DirtyCount(),
 		"httpRoutes":     httpgateway.DefaultRouteStore.Stats(),
 		"httpAccessLogs": httpgateway.CurrentAccessLogWriterStats(),

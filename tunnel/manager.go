@@ -14,6 +14,7 @@ import (
 	"navmesh-go/domains"
 
 	"github.com/google/uuid"
+	"github.com/hashicorp/yamux"
 	"github.com/quic-go/quic-go"
 	"github.com/wfu-work/nav-common-go-lib/global"
 	"go.uber.org/zap"
@@ -23,6 +24,7 @@ type DeviceConnectionInfo struct {
 	DeviceGuid     string `json:"deviceGuid"`
 	SnCode         string `json:"sncode"`
 	Alias          string `json:"alias"`
+	Transport      string `json:"transport,omitempty"`
 	RemoteAddr     string `json:"remoteAddr"`
 	ConnectedTime  int64  `json:"connectedTime"`
 	LastActiveTime int64  `json:"lastActiveTime"`
@@ -34,6 +36,7 @@ type DeviceConnection struct {
 	data       *quic.Conn
 	tcpControl net.Conn
 	tcpData    chan net.Conn
+	tcpMux     *yamux.Session
 }
 
 type Manager struct {
@@ -71,6 +74,7 @@ func (m *Manager) RegisterQUIC(device domains.Device, conn *quic.Conn, role stri
 		DeviceGuid:     device.Guid,
 		SnCode:         device.Sncode,
 		Alias:          device.Alias,
+		Transport:      TransportQUIC,
 		RemoteAddr:     conn.RemoteAddr().String(),
 		ConnectedTime:  now,
 		LastActiveTime: now,
@@ -115,6 +119,7 @@ func (m *Manager) RegisterTCP(device domains.Device, conn net.Conn, role string)
 		DeviceGuid:     device.Guid,
 		SnCode:         device.Sncode,
 		Alias:          device.Alias,
+		Transport:      TransportTCP,
 		RemoteAddr:     conn.RemoteAddr().String(),
 		ConnectedTime:  now,
 		LastActiveTime: now,
@@ -143,6 +148,49 @@ func (m *Manager) RegisterTCP(device domains.Device, conn net.Conn, role string)
 	closeDeviceItem(replaced, "device connection replaced")
 	markDeviceConnectionsClosed(device.Guid, now)
 	recordDeviceConnection(device.Guid, TransportTCP, info.RemoteAddr, now)
+}
+
+func (m *Manager) RegisterTCPMux(device domains.Device, session *yamux.Session, remoteAddr string) {
+	if session == nil {
+		return
+	}
+	now := domains.NowMilli()
+	info := DeviceConnectionInfo{
+		DeviceGuid:     device.Guid,
+		SnCode:         device.Sncode,
+		Alias:          device.Alias,
+		Transport:      TransportTCPMux,
+		RemoteAddr:     strings.TrimSpace(remoteAddr),
+		ConnectedTime:  now,
+		LastActiveTime: now,
+	}
+	m.mu.Lock()
+	replaced := m.connections[device.Guid]
+	m.connections[device.Guid] = &DeviceConnection{
+		info:   info,
+		tcpMux: session,
+	}
+	m.mu.Unlock()
+	closeDeviceItem(replaced, "device connection replaced")
+	markDeviceConnectionsClosed(device.Guid, now)
+	recordDeviceConnection(device.Guid, TransportTCPMux, info.RemoteAddr, now)
+}
+
+func (m *Manager) UnregisterTCPMux(deviceGuid string, session *yamux.Session) bool {
+	if strings.TrimSpace(deviceGuid) == "" || session == nil {
+		return false
+	}
+	m.mu.Lock()
+	item := m.connections[deviceGuid]
+	if item == nil || item.tcpMux != session {
+		m.mu.Unlock()
+		return false
+	}
+	delete(m.connections, deviceGuid)
+	m.mu.Unlock()
+	closeDeviceItem(item, "device unregister")
+	markDeviceConnectionsClosed(deviceGuid, domains.NowMilli())
+	return true
 }
 
 func (m *Manager) Unregister(deviceGuid string) {
@@ -279,14 +327,27 @@ func (m *Manager) OpenTCPStream(ctx context.Context, deviceGuid, targetHost stri
 	var data *quic.Conn
 	var tcpControl net.Conn
 	var tcpData chan net.Conn
+	var tcpMux *yamux.Session
 	if item != nil {
 		data = item.data
 		tcpControl = item.tcpControl
 		tcpData = item.tcpData
+		tcpMux = item.tcpMux
 	}
 	m.mu.RUnlock()
 	if item == nil {
 		return nil, errors.New("device tunnel offline")
+	}
+	if tcpMux != nil {
+		stream, err := m.openTCPOverYamux(ctx, tcpMux, targetHost, targetPort)
+		if err == nil {
+			m.Touch(deviceGuid)
+			return stream, nil
+		}
+		if shouldCloseTunnelAfterYamuxError(tcpMux, err) {
+			m.CloseDeviceIfCurrent(deviceGuid, item, "open tcp over tcp-mux failed: "+err.Error())
+		}
+		return nil, err
 	}
 	dataConn, dataErr := m.openTCPOverDataConn(ctx, tcpControl, tcpData, targetHost, targetPort)
 	if dataErr == nil {
@@ -316,14 +377,27 @@ func (m *Manager) OpenServiceLogStream(ctx context.Context, deviceGuid, serviceN
 	var data *quic.Conn
 	var tcpControl net.Conn
 	var tcpData chan net.Conn
+	var tcpMux *yamux.Session
 	if item != nil {
 		data = item.data
 		tcpControl = item.tcpControl
 		tcpData = item.tcpData
+		tcpMux = item.tcpMux
 	}
 	m.mu.RUnlock()
 	if item == nil {
 		return nil, errors.New("device tunnel offline")
+	}
+	if tcpMux != nil {
+		stream, err := m.openServiceLogOverYamux(ctx, tcpMux, serviceName, tail)
+		if err == nil {
+			m.Touch(deviceGuid)
+			return stream, nil
+		}
+		if shouldCloseTunnelAfterYamuxError(tcpMux, err) {
+			m.CloseDeviceIfCurrent(deviceGuid, item, "open service log over tcp-mux failed: "+err.Error())
+		}
+		return nil, err
 	}
 	dataConn, dataErr := m.openServiceLogOverDataConn(ctx, tcpControl, tcpData, serviceName, tail)
 	if dataErr == nil {
@@ -347,6 +421,84 @@ func (m *Manager) OpenServiceLogStream(ctx context.Context, deviceGuid, serviceN
 	return nil, errors.New("device tunnel data channel unavailable")
 }
 
+func (m *Manager) openTCPOverYamux(ctx context.Context, session *yamux.Session, targetHost string, targetPort int) (io.ReadWriteCloser, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	stream, err := session.OpenStream()
+	if err != nil {
+		return nil, err
+	}
+	clearDeadline := applyContextDeadline(stream, ctx)
+	defer clearDeadline()
+	frame := Frame{Type: FrameTypeOpenTCP, RequestID: uuid.NewString(), TargetHost: targetHost, TargetPort: targetPort}
+	payload, err := EncodeFrame(frame)
+	if err != nil {
+		_ = stream.Close()
+		return nil, err
+	}
+	if _, err := stream.Write(payload); err != nil {
+		_ = stream.Close()
+		return nil, err
+	}
+	ack, wrapped, err := ReadFrameAndWrap(stream)
+	if err != nil {
+		_ = stream.Close()
+		return nil, err
+	}
+	if ack.Type == FrameTypeError || !ack.OK {
+		_ = wrapped.Close()
+		if ack.Message == "" {
+			ack.Message = "open tcp rejected"
+		}
+		return nil, errors.New(ack.Message)
+	}
+	if ack.Type != FrameTypeOpenTCPAck {
+		_ = wrapped.Close()
+		return nil, errors.New("invalid open tcp ack")
+	}
+	return wrapped, nil
+}
+
+func (m *Manager) openServiceLogOverYamux(ctx context.Context, session *yamux.Session, serviceName string, tail int) (io.ReadWriteCloser, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	stream, err := session.OpenStream()
+	if err != nil {
+		return nil, err
+	}
+	clearDeadline := applyContextDeadline(stream, ctx)
+	defer clearDeadline()
+	if err := writeOpenServiceLogFrame(stream, serviceName, tail); err != nil {
+		_ = stream.Close()
+		return nil, err
+	}
+	ack, wrapped, err := ReadFrameAndWrap(stream)
+	if err != nil {
+		_ = stream.Close()
+		return nil, err
+	}
+	if err := validateOpenServiceLogAck(ack); err != nil {
+		_ = wrapped.Close()
+		return nil, err
+	}
+	return wrapped, nil
+}
+
+func shouldCloseTunnelAfterYamuxError(session *yamux.Session, err error) bool {
+	if session != nil && session.IsClosed() {
+		return true
+	}
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, yamux.ErrSessionShutdown) ||
+		errors.Is(err, yamux.ErrKeepAliveTimeout) ||
+		errors.Is(err, yamux.ErrConnectionWriteTimeout) ||
+		shouldCloseTunnelAfterOpenTCPError(err)
+}
+
 func (m *Manager) openTCPOverQUICConn(ctx context.Context, conn *quic.Conn, targetHost string, targetPort int) (io.ReadWriteCloser, error) {
 	stream, err := conn.OpenStreamSync(ctx)
 	if err != nil {
@@ -364,23 +516,23 @@ func (m *Manager) openTCPOverQUICConn(ctx context.Context, conn *quic.Conn, targ
 		_ = stream.Close()
 		return nil, err
 	}
-	ack, err := readFrame(stream)
+	ack, wrapped, err := ReadFrameAndWrap(stream)
 	if err != nil {
 		_ = stream.Close()
 		return nil, err
 	}
 	if ack.Type == FrameTypeError || !ack.OK {
-		_ = stream.Close()
+		_ = wrapped.Close()
 		if ack.Message == "" {
 			ack.Message = "open tcp rejected"
 		}
 		return nil, errors.New(ack.Message)
 	}
 	if ack.Type != FrameTypeOpenTCPAck {
-		_ = stream.Close()
+		_ = wrapped.Close()
 		return nil, errors.New("invalid open tcp ack")
 	}
-	return stream, nil
+	return wrapped, nil
 }
 
 func (m *Manager) openServiceLogOverQUICConn(ctx context.Context, conn *quic.Conn, serviceName string, tail int) (io.ReadWriteCloser, error) {
@@ -394,16 +546,16 @@ func (m *Manager) openServiceLogOverQUICConn(ctx context.Context, conn *quic.Con
 		_ = stream.Close()
 		return nil, err
 	}
-	ack, err := readFrame(stream)
+	ack, wrapped, err := ReadFrameAndWrap(stream)
 	if err != nil {
 		_ = stream.Close()
 		return nil, err
 	}
 	if err := validateOpenServiceLogAck(ack); err != nil {
-		_ = stream.Close()
+		_ = wrapped.Close()
 		return nil, err
 	}
-	return stream, nil
+	return wrapped, nil
 }
 
 func (m *Manager) openTCPOverDataConn(ctx context.Context, tcpControl net.Conn, tcpData <-chan net.Conn, targetHost string, targetPort int) (io.ReadWriteCloser, error) {
@@ -427,23 +579,23 @@ func (m *Manager) openTCPOverDataConn(ctx context.Context, tcpControl net.Conn, 
 			_ = conn.Close()
 			return nil, err
 		}
-		ack, err := readFrameFromReader(conn)
+		ack, wrapped, err := ReadFrameAndWrap(conn)
 		if err != nil {
 			_ = conn.Close()
 			return nil, err
 		}
 		if ack.Type == FrameTypeError || !ack.OK {
-			_ = conn.Close()
+			_ = wrapped.Close()
 			if ack.Message == "" {
 				ack.Message = "open tcp rejected"
 			}
 			return nil, errors.New(ack.Message)
 		}
 		if ack.Type != FrameTypeOpenTCPAck {
-			_ = conn.Close()
+			_ = wrapped.Close()
 			return nil, errors.New("invalid open tcp ack")
 		}
-		return conn, nil
+		return wrapped, nil
 	case <-ctx.Done():
 		return nil, fmt.Errorf("%w: %w", ErrTCPDataChannelExhausted, ctx.Err())
 	}
@@ -464,16 +616,16 @@ func (m *Manager) openServiceLogOverDataConn(ctx context.Context, tcpControl net
 			_ = conn.Close()
 			return nil, err
 		}
-		ack, err := readFrameFromReader(conn)
+		ack, wrapped, err := ReadFrameAndWrap(conn)
 		if err != nil {
 			_ = conn.Close()
 			return nil, err
 		}
 		if err := validateOpenServiceLogAck(ack); err != nil {
-			_ = conn.Close()
+			_ = wrapped.Close()
 			return nil, err
 		}
-		return conn, nil
+		return wrapped, nil
 	case <-ctx.Done():
 		return nil, fmt.Errorf("%w: %w", ErrTCPDataChannelExhausted, ctx.Err())
 	}
@@ -509,7 +661,9 @@ func (m *Manager) CloseAll() {
 	m.mu.Unlock()
 	for guid, item := range connections {
 		closeDeviceItem(item, "server shutting down")
-		global.NAV_LOG.Debug("close tunnel connection", zap.String("deviceGuid", guid))
+		if global.NAV_LOG != nil {
+			global.NAV_LOG.Debug("close tunnel connection", zap.String("deviceGuid", guid))
+		}
 	}
 }
 
@@ -525,6 +679,9 @@ func closeDeviceItem(item *DeviceConnection, reason string) {
 	}
 	if item.tcpControl != nil {
 		_ = item.tcpControl.Close()
+	}
+	if item.tcpMux != nil {
+		_ = item.tcpMux.Close()
 	}
 	if item.tcpData != nil {
 		for {

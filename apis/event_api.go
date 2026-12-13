@@ -46,6 +46,18 @@ func (e EventApi) Close(c *gin.Context) {
 	response.Ok(true, c)
 }
 
+func (e EventApi) CreateWSTicket(c *gin.Context) {
+	subject := utils.FirstNonEmpty(c.GetString("userName"), c.GetString("userGuid"), c.ClientIP())
+	ticket, expiresAt, err := services.DefaultEventWSTicketStore.Issue(subject)
+	if fail(c, err) {
+		return
+	}
+	response.Ok(gin.H{
+		"ticket":    ticket,
+		"expiresAt": expiresAt,
+	}, c)
+}
+
 func (e EventApi) Stream(c *gin.Context) {
 	services.ServiceGroupApp.EventWebSocket.ServeHTTP(c.Writer, c.Request)
 }

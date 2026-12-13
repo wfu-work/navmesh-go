@@ -118,6 +118,9 @@ func registerTables() {
 	if err := ensureDataDirs(); err != nil {
 		panic(fmt.Errorf("ensure navmesh data dir: %w", err))
 	}
+	if err := utils.InitSecretKey(configString("navmesh.secret-key"), filepath.Join(navmeshDataDir(), ".secret.key")); err != nil {
+		panic(fmt.Errorf("init navmesh secret key: %w", err))
+	}
 	err := global.NAV_DB.AutoMigrate(
 		domains.Device{},
 		domains.DeviceToken{},
@@ -152,7 +155,21 @@ func registerTables() {
 	seedDefaultSettings()
 	services.ServiceGroupApp.GroupService.SeedDefaults()
 	services.ServiceGroupApp.MessageService.SeedDefaults()
+	migratePlaintextSecrets()
 	global.NAV_LOG.Info("register navmesh business table success")
+}
+
+func migratePlaintextSecrets() {
+	if migrated, err := services.ServiceGroupApp.DeviceTokenService.MigratePlaintextTokens(); err != nil {
+		global.NAV_LOG.Warn("migrate plaintext device tokens failed", zap.Error(err))
+	} else if migrated > 0 {
+		global.NAV_LOG.Info("encrypted legacy plaintext device tokens", zap.Int("count", migrated))
+	}
+	if migrated, err := services.ServiceGroupApp.MessageService.MigratePlaintextEmailPasswords(); err != nil {
+		global.NAV_LOG.Warn("migrate plaintext smtp passwords failed", zap.Error(err))
+	} else if migrated > 0 {
+		global.NAV_LOG.Info("encrypted legacy plaintext smtp passwords", zap.Int("count", migrated))
+	}
 }
 
 func warnInsecureRuntimeConfig() {
@@ -286,6 +303,8 @@ func sqliteConnectionPragmas() []string {
 		"PRAGMA journal_mode = WAL",
 		"PRAGMA synchronous = NORMAL",
 		"PRAGMA foreign_keys = ON",
+		"PRAGMA temp_store = MEMORY",
+		"PRAGMA cache_size = -16384",
 	}
 }
 
@@ -335,6 +354,7 @@ func seedDefaultSettings() {
 		"tcp_public_port_max":              "29999",
 		"tunnel_listen":                    ":3008",
 		"tunnel_enabled":                   "true",
+		"tunnel_tcp_allow_plaintext":       "false",
 		"device_register_token":            services.DefaultDeviceRegisterToken(),
 		"device_heartbeat_timeout":         "180s",
 		"device_offline_check_interval":    "30s",
@@ -421,6 +441,9 @@ func startHTTPRuntime() {
 	if err := httpgateway.StartAccessLogWriter(global.NAV_DB); err != nil {
 		global.NAV_LOG.Warn("start http access log writer failed", zap.Error(err))
 	}
+	if err := httpgateway.StartSessionWriter(global.NAV_DB); err != nil {
+		global.NAV_LOG.Warn("start http session writer failed", zap.Error(err))
+	}
 }
 
 func stopHTTPRuntime() {
@@ -437,6 +460,9 @@ func stopHTTPRuntime() {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	if err := httpgateway.StopSessionWriter(ctx); err != nil {
+		global.NAV_LOG.Warn("stop http session writer failed", zap.Error(err))
+	}
 	if err := httpgateway.StopAccessLogWriter(ctx); err != nil {
 		global.NAV_LOG.Warn("stop http access log writer failed", zap.Error(err))
 	}
@@ -532,10 +558,40 @@ func startTunnelServer() {
 		return
 	}
 	addr := getSettingValue("tunnel_listen", ":3008")
-	tunnelServer = tunnel.NewServer(addr, tunnel.DefaultManager)
+	opts := tunnel.ServerOptions{
+		TLS: tunnel.TLSOptions{
+			CertFile: configString("navmesh.tunnel-cert-file"),
+			KeyFile:  configString("navmesh.tunnel-key-file"),
+			DataDir:  filepath.Join(navmeshDataDir(), "tls"),
+		},
+		AllowPlaintextTCP:     allowPlaintextTCPTunnel(),
+		AllowPlaintextTCPFunc: allowPlaintextTCPTunnel,
+	}
+	tunnelServer = tunnel.NewServerWithOptions(addr, tunnel.DefaultManager, opts)
 	if err := tunnelServer.Start(); err != nil {
 		panic(fmt.Errorf("start navmesh tunnel server at %s: %w", addr, err))
 	}
+}
+
+func navmeshDataDir() string {
+	if value := configString("navmesh.data-dir"); value != "" {
+		return value
+	}
+	return "./data/navmesh"
+}
+
+func configString(key string) string {
+	if global.NAV_VIPER == nil {
+		return ""
+	}
+	return strings.TrimSpace(global.NAV_VIPER.GetString(key))
+}
+
+func allowPlaintextTCPTunnel() bool {
+	if global.NAV_VIPER != nil && global.NAV_VIPER.IsSet("navmesh.tunnel-tcp-allow-plaintext") {
+		return global.NAV_VIPER.GetBool("navmesh.tunnel-tcp-allow-plaintext")
+	}
+	return strings.EqualFold(services.ServiceGroupApp.SettingService.Value("tunnel_tcp_allow_plaintext", "false"), "true")
 }
 
 func startSSHServer() {

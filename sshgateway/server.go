@@ -301,29 +301,6 @@ func findRouteByTarget(target string) (*sshRoute, error) {
 	return &sshRoute{Alias: alias, Device: device}, nil
 }
 
-func findRouteByEntrypoint(entrypointIP string) (*sshRoute, error) {
-	if entrypointIP == "" {
-		return nil, errors.New("empty entrypoint ip")
-	}
-	var alias domains.SSHAlias
-	err := global.NAV_DB.Where("entrypoint_ip = ? AND status = ?", entrypointIP, int(domains.StatusEnabled)).First(&alias).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		var entry domains.SSHEntrypoint
-		if eerr := global.NAV_DB.Where("ip = ? AND status = ?", entrypointIP, int(domains.StatusEnabled)).First(&entry).Error; eerr != nil {
-			return nil, err
-		}
-		err = global.NAV_DB.Where("device_guid = ? AND status = ?", entry.DeviceGuid, int(domains.StatusEnabled)).First(&alias).Error
-	}
-	if err != nil {
-		return nil, err
-	}
-	var device domains.Device
-	if err := global.NAV_DB.Where("guid = ? AND status != ?", alias.DeviceGuid, domains.DeviceStatusDisabled).First(&device).Error; err != nil {
-		return nil, err
-	}
-	return &sshRoute{Alias: alias, Device: device}, nil
-}
-
 func proxyPublicHost(route *sshRoute) string {
 	if route == nil {
 		return ""
@@ -332,14 +309,6 @@ func proxyPublicHost(route *sshRoute) string {
 		return route.Alias.Domain
 	}
 	return route.Device.Sncode
-}
-
-func localAddrIP(addr net.Addr) string {
-	host, _, err := net.SplitHostPort(addr.String())
-	if err != nil {
-		return addr.String()
-	}
-	return streambridge.NormalizeIP(host)
 }
 
 func remoteAddrIP(addr net.Addr) string {

@@ -521,7 +521,11 @@ func (s EmailService) sendHTML(config domains.MessageEmailConfig, recipients []s
 	message.WriteString(htmlBody)
 	auth := smtp.Auth(nil)
 	username := strings.TrimSpace(config.Username)
-	password := strings.TrimSpace(config.Password)
+	decryptedPassword, err := utils.DecryptSecret(config.Password)
+	if err != nil {
+		return fmt.Errorf("decrypt email config password: %w", err)
+	}
+	password := strings.TrimSpace(decryptedPassword)
 	if username != "" || password != "" {
 		auth = smtp.PlainAuth("", username, password, host)
 	}

@@ -30,6 +30,7 @@ type Server struct {
 	listener  net.Listener
 	manager   *tunnel.Manager
 	transport *http.Transport
+	proxy     *httputil.ReverseProxy
 	routes    *RouteStore
 	wg        sync.WaitGroup
 }
@@ -49,6 +50,7 @@ func NewServer(addr string, manager *tunnel.Manager) *Server {
 	}
 	s := &Server{addr: addr, manager: manager, routes: DefaultRouteStore}
 	s.transport = newTunnelHTTPTransport(manager)
+	s.proxy = newSharedHTTPReverseProxy(s.transport)
 	s.server = &http.Server{
 		Addr:              addr,
 		Handler:           s,
@@ -152,30 +154,55 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeAccessLog(mappingLogInput{MappingGuid: mapping.Guid, DeviceGuid: device.Guid, Host: host, Method: r.Method, Path: requestPath, SourceIP: clientIP, StatusCode: http.StatusForbidden, DurationMs: time.Since(start).Milliseconds(), BytesIn: bytesIn, ErrorMessage: "access policy denied"})
 		return
 	}
-	proxy := newHTTPReverseProxy(s.transport, mapping, device, host, clientIP)
-	proxy.ServeHTTP(w, r)
+	ctx := context.WithValue(r.Context(), httpMappingContextKey{}, httpMappingContext{
+		Mapping:  mapping,
+		Device:   device,
+		Host:     host,
+		SourceIP: clientIP,
+	})
+	s.proxy.ServeHTTP(w, r.WithContext(ctx))
 }
 
-type httpReverseProxy struct {
-	proxy *httputil.ReverseProxy
+type proxyBufferPool struct {
+	pool sync.Pool
 }
 
-func newHTTPReverseProxy(transport *http.Transport, mapping domains.PortMapping, device domains.Device, host, clientIP string) *httpReverseProxy {
-	proxy := &httputil.ReverseProxy{
+func newProxyBufferPool() *proxyBufferPool {
+	return &proxyBufferPool{
+		pool: sync.Pool{
+			New: func() any {
+				buf := make([]byte, 32*1024)
+				return &buf
+			},
+		},
+	}
+}
+
+func (p *proxyBufferPool) Get() []byte {
+	return *(p.pool.Get().(*[]byte))
+}
+
+func (p *proxyBufferPool) Put(buf []byte) {
+	if cap(buf) < 32*1024 {
+		return
+	}
+	buf = buf[:32*1024]
+	p.pool.Put(&buf)
+}
+
+func newSharedHTTPReverseProxy(transport *http.Transport) *httputil.ReverseProxy {
+	return &httputil.ReverseProxy{
+		BufferPool: newProxyBufferPool(),
 		Rewrite: func(pr *httputil.ProxyRequest) {
+			info, _ := pr.In.Context().Value(httpMappingContextKey{}).(httpMappingContext)
 			pr.Out.URL.Scheme = "http"
-			pr.Out.URL.Host = proxyPoolHost(mapping)
-			pr.Out.Host = firstNonEmpty(mapping.PublicHost, host)
-			setForwardedHeaders(pr, host, clientIP)
+			pr.Out.URL.Host = proxyPoolHost(info.Mapping)
+			pr.Out.Host = firstNonEmpty(info.Mapping.PublicHost, info.Host)
+			setForwardedHeaders(pr, info.Host, info.SourceIP)
 		},
-		Transport: &httpMappingRoundTripper{
-			base:     transport,
-			mapping:  mapping,
-			device:   device,
-			host:     host,
-			sourceIP: clientIP,
-		},
+		Transport: &httpMappingRoundTripper{base: transport},
 		ErrorHandler: func(rw http.ResponseWriter, req *http.Request, err error) {
+			info, _ := req.Context().Value(httpMappingContextKey{}).(httpMappingContext)
 			title := "目标服务暂时不可用"
 			subtitle := "网关暂时无法连接现场设备的目标服务。"
 			hint := "请稍后刷新重试；如果持续出现，请检查设备客户端和本地 Web 服务是否正常运行。"
@@ -193,16 +220,15 @@ func newHTTPReverseProxy(transport *http.Transport, mapping domains.PortMapping,
 				StatusCode:  statusCode,
 				Title:       title,
 				Subtitle:    subtitle,
-				Host:        host,
+				Host:        info.Host,
 				Path:        req.URL.RequestURI(),
-				DeviceName:  displayDeviceName(device),
-				MappingName: displayMappingName(mapping),
+				DeviceName:  displayDeviceName(info.Device),
+				MappingName: displayMappingName(info.Mapping),
 				Hint:        hint,
 			})
 		},
 		FlushInterval: 50 * time.Millisecond,
 	}
-	return &httpReverseProxy{proxy: proxy}
 }
 
 func setForwardedHeaders(pr *httputil.ProxyRequest, host, clientIP string) {
@@ -285,10 +311,6 @@ func firstNonEmpty(values ...string) string {
 	return ""
 }
 
-func (p *httpReverseProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	p.proxy.ServeHTTP(w, r)
-}
-
 type httpMappingContextKey struct{}
 
 type httpMappingContext struct {
@@ -299,18 +321,15 @@ type httpMappingContext struct {
 }
 
 type httpMappingRoundTripper struct {
-	base     http.RoundTripper
-	mapping  domains.PortMapping
-	device   domains.Device
-	host     string
-	sourceIP string
+	base http.RoundTripper
 }
 
 func (rt *httpMappingRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	start := time.Now()
+	info, _ := req.Context().Value(httpMappingContextKey{}).(httpMappingContext)
 	requestPath := req.URL.RequestURI()
 	requestMethod := req.Method
-	source := rt.sourceIP
+	source := info.SourceIP
 	var bytesIn int64
 	var bytesOut int64
 	var tunnelOpenMs int64
@@ -322,9 +341,9 @@ func (rt *httpMappingRoundTripper) RoundTrip(req *http.Request) (*http.Response,
 	finish := func(reason string) {
 		finishOnce.Do(func() {
 			writeAccessLog(mappingLogInput{
-				MappingGuid:  rt.mapping.Guid,
-				DeviceGuid:   rt.device.Guid,
-				Host:         rt.host,
+				MappingGuid:  info.Mapping.Guid,
+				DeviceGuid:   info.Device.Guid,
+				Host:         info.Host,
 				Method:       requestMethod,
 				Path:         requestPath,
 				SourceIP:     source,
@@ -348,12 +367,6 @@ func (rt *httpMappingRoundTripper) RoundTrip(req *http.Request) (*http.Response,
 			},
 		}
 	}
-	ctx := context.WithValue(req.Context(), httpMappingContextKey{}, httpMappingContext{
-		Mapping:  rt.mapping,
-		Device:   rt.device,
-		Host:     rt.host,
-		SourceIP: rt.sourceIP,
-	})
 	trace := &httptrace.ClientTrace{
 		GotConn: func(info httptrace.GotConnInfo) {
 			reusedConn.Store(info.Reused)
@@ -365,8 +378,7 @@ func (rt *httpMappingRoundTripper) RoundTrip(req *http.Request) (*http.Response,
 			atomic.CompareAndSwapInt64(&firstByteMs, 0, time.Since(start).Milliseconds())
 		},
 	}
-	ctx = httptrace.WithClientTrace(ctx, trace)
-	req = req.WithContext(ctx)
+	req = req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
 	resp, err := rt.base.RoundTrip(req)
 	atomic.StoreInt64(&upstreamMs, time.Since(start).Milliseconds())
 	if err != nil {
@@ -475,13 +487,14 @@ func (e *tunnelDialError) Unwrap() error {
 
 type tunnelHTTPConn struct {
 	io.ReadWriteCloser
-	sessionGuid string
-	sourceIP    string
-	permit      *services.SessionPermit
-	idleTimeout time.Duration
-	bytesIn     atomic.Int64
-	bytesOut    atomic.Int64
-	closed      atomic.Bool
+	sessionGuid    string
+	sourceIP       string
+	permit         *services.SessionPermit
+	idleTimeout    time.Duration
+	lastDeadlineNs atomic.Int64
+	bytesIn        atomic.Int64
+	bytesOut       atomic.Int64
+	closed         atomic.Bool
 }
 
 func (c *tunnelHTTPConn) Read(p []byte) (int, error) {
@@ -522,7 +535,19 @@ func (c *tunnelHTTPConn) refreshIdleDeadline() {
 	if c.idleTimeout <= 0 {
 		return
 	}
-	_ = c.SetDeadline(time.Now().Add(c.idleTimeout))
+	now := time.Now()
+	nowNs := now.UnixNano()
+	step := c.idleTimeout / 4
+	if step > 2*time.Second {
+		step = 2 * time.Second
+	}
+	last := c.lastDeadlineNs.Load()
+	if last > 0 && nowNs-last < step.Nanoseconds() {
+		return
+	}
+	if c.lastDeadlineNs.CompareAndSwap(last, nowNs) {
+		_ = c.SetDeadline(now.Add(c.idleTimeout))
+	}
 }
 
 func (c *tunnelHTTPConn) LocalAddr() net.Addr {
@@ -904,18 +929,10 @@ func createHTTPSession(mapping domains.PortMapping, device domains.Device, reque
 	if requestPath != "" {
 		session.Username = requestPath
 	}
-	_ = global.NAV_DB.Create(&session).Error
+	enqueueSessionCreate(session)
 	return session
 }
 
 func closeHTTPSession(guid string, bytesIn, bytesOut int64, reason string) {
-	now := domains.NowMilli()
-	_ = global.NAV_DB.Model(&domains.TunnelSession{}).Where("guid = ?", guid).Updates(map[string]any{
-		"status":            int(domains.StatusDisabled),
-		"bytes_in":          bytesIn,
-		"bytes_out":         bytesOut,
-		"end_time":          now,
-		"update_time":       now,
-		"disconnect_reason": strings.TrimSpace(reason),
-	}).Error
+	enqueueSessionClose(guid, bytesIn, bytesOut, reason)
 }

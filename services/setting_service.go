@@ -75,6 +75,9 @@ func (s SettingService) Save(key, value string) (*domains.Setting, error) {
 	if err == nil && key == "telemetry_sample_interval" {
 		invalidateTelemetrySampleInterval()
 	}
+	if err == nil && isRuntimePolicySetting(key) {
+		DefaultRuntimePolicy.InvalidateSettings()
+	}
 	return &row, err
 }
 
@@ -134,6 +137,15 @@ func invalidateSettingValueCache(db *gorm.DB, key string) {
 func isTCPMappingSetting(key string) bool {
 	switch key {
 	case "tcp_mapping_enabled", "tcp_public_port_min", "tcp_public_port_max", "tcp_gateway_domain":
+		return true
+	default:
+		return false
+	}
+}
+
+func isRuntimePolicySetting(key string) bool {
+	switch key {
+	case "max_concurrent_sessions", "max_device_sessions", "rate_limit_per_minute", "session_idle_timeout":
 		return true
 	default:
 		return false

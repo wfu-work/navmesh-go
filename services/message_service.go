@@ -114,7 +114,11 @@ func (s MessageService) SaveEmailConfig(req SaveMessageEmailConfigRequest) (*dom
 	row.Port = req.Port
 	row.Username = req.Username
 	if req.Password != "" {
-		row.Password = req.Password
+		encryptedPassword, encErr := utils.EncryptSecret(req.Password)
+		if encErr != nil {
+			return nil, encErr
+		}
+		row.Password = encryptedPassword
 	}
 	row.FromEmail = req.FromEmail
 	row.FromName = req.FromName
@@ -165,6 +169,32 @@ func (s MessageService) DisableEmailConfig(guid string) error {
 
 func (s MessageService) DeleteEmailConfig(guid string) error {
 	return s.delete(&domains.MessageEmailConfig{}, guid, "email config not found")
+}
+
+// MigratePlaintextEmailPasswords encrypts legacy unencrypted SMTP passwords at rest.
+func (s MessageService) MigratePlaintextEmailPasswords() (int, error) {
+	if s.DB() == nil {
+		return 0, nil
+	}
+	var rows []domains.MessageEmailConfig
+	if err := s.DB().Where("password <> ''").Find(&rows).Error; err != nil {
+		return 0, err
+	}
+	migrated := 0
+	for _, row := range rows {
+		if utils.IsEncryptedSecret(row.Password) {
+			continue
+		}
+		encrypted, err := utils.EncryptSecret(row.Password)
+		if err != nil {
+			return migrated, err
+		}
+		if err := s.DB().Model(&domains.MessageEmailConfig{}).Where("guid = ?", row.Guid).Update("password", encrypted).Error; err != nil {
+			return migrated, err
+		}
+		migrated++
+	}
+	return migrated, nil
 }
 
 func (s MessageService) ListTemplates(params map[string]string) ([]domains.MessageTemplate, int64, error) {

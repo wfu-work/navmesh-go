@@ -5,12 +5,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
-
-	"navmesh-go/domains"
 
 	"github.com/wfu-work/nav-common-go-lib/global"
 )
+
+const runtimeSettingsCacheTTL = 5 * time.Second
 
 type SessionPermit struct {
 	DeviceGuid string
@@ -18,13 +19,14 @@ type SessionPermit struct {
 }
 
 type RuntimePolicy struct {
-	mu           sync.Mutex
-	total        int
-	byDevice     map[string]int
-	sourceHits   map[string][]time.Time
-	lastHitSweep time.Time
-	lastSettings time.Time
-	settings     RuntimeSettings
+	mu             sync.Mutex
+	total          int
+	byDevice       map[string]int
+	sourceHits     map[string][]time.Time
+	lastHitSweep   time.Time
+	refreshMu      sync.Mutex
+	lastSettingsNs atomic.Int64
+	settings       atomic.Pointer[RuntimeSettings]
 }
 
 type RuntimeSettings struct {
@@ -35,11 +37,13 @@ type RuntimeSettings struct {
 }
 
 func NewRuntimePolicy() *RuntimePolicy {
-	return &RuntimePolicy{
+	policy := &RuntimePolicy{
 		byDevice:   make(map[string]int),
 		sourceHits: make(map[string][]time.Time),
-		settings:   defaultRuntimeSettings(),
 	}
+	defaults := defaultRuntimeSettings()
+	policy.settings.Store(&defaults)
+	return policy
 }
 
 func (p *RuntimePolicy) Acquire(deviceGuid, sourceIP string) (*SessionPermit, error) {
@@ -124,19 +128,36 @@ func (p *RuntimePolicy) Snapshot() RuntimeSettings {
 	return p.currentSettings()
 }
 
-func (p *RuntimePolicy) currentSettings() RuntimeSettings {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if time.Since(p.lastSettings) < 5*time.Second {
-		return p.settings
+// InvalidateSettings forces the next read to reload runtime settings from DB/cache.
+func (p *RuntimePolicy) InvalidateSettings() {
+	if p == nil {
+		return
 	}
-	p.settings = loadRuntimeSettings()
-	p.lastSettings = time.Now()
-	return p.settings
+	p.lastSettingsNs.Store(0)
+}
+
+func (p *RuntimePolicy) currentSettings() RuntimeSettings {
+	nowNs := time.Now().UnixNano()
+	if cur := p.settings.Load(); cur != nil && p.lastSettingsNs.Load() > 0 && nowNs-p.lastSettingsNs.Load() < runtimeSettingsCacheTTL.Nanoseconds() {
+		return *cur
+	}
+	p.refreshMu.Lock()
+	defer p.refreshMu.Unlock()
+	nowNs = time.Now().UnixNano()
+	if cur := p.settings.Load(); cur != nil && p.lastSettingsNs.Load() > 0 && nowNs-p.lastSettingsNs.Load() < runtimeSettingsCacheTTL.Nanoseconds() {
+		return *cur
+	}
+	loaded := loadRuntimeSettings()
+	p.settings.Store(&loaded)
+	p.lastSettingsNs.Store(time.Now().UnixNano())
+	return loaded
 }
 
 func loadRuntimeSettings() RuntimeSettings {
 	settings := defaultRuntimeSettings()
+	if global.NAV_DB == nil {
+		return settings
+	}
 	settings.MaxConcurrentSessions = settingIntValue("max_concurrent_sessions", settings.MaxConcurrentSessions)
 	settings.MaxDeviceSessions = settingIntValue("max_device_sessions", settings.MaxDeviceSessions)
 	settings.RateLimitPerMinute = settingIntValue("rate_limit_per_minute", settings.RateLimitPerMinute)
@@ -154,11 +175,11 @@ func defaultRuntimeSettings() RuntimeSettings {
 }
 
 func settingIntValue(key string, def int) int {
-	var row domains.Setting
-	if err := global.NAV_DB.Where("key = ?", key).First(&row).Error; err != nil {
+	raw := strings.TrimSpace(ServiceGroupApp.SettingService.Value(key, ""))
+	if raw == "" {
 		return def
 	}
-	value, err := strconv.Atoi(strings.TrimSpace(row.Value))
+	value, err := strconv.Atoi(raw)
 	if err != nil {
 		return def
 	}
@@ -166,11 +187,11 @@ func settingIntValue(key string, def int) int {
 }
 
 func settingDurationValue(key string, def time.Duration) time.Duration {
-	var row domains.Setting
-	if err := global.NAV_DB.Where("key = ?", key).First(&row).Error; err != nil {
+	raw := strings.TrimSpace(ServiceGroupApp.SettingService.Value(key, ""))
+	if raw == "" {
 		return def
 	}
-	value, err := time.ParseDuration(strings.TrimSpace(row.Value))
+	value, err := time.ParseDuration(raw)
 	if err != nil || value <= 0 {
 		return def
 	}

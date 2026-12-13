@@ -18,40 +18,42 @@ https://test01.qx.navfirst.com -> 边缘设备 127.0.0.1:7090
 
 ## 功能特性
 
-- 支持没有公网 IP 的设备通过反向隧道接入。
-- 支持 Linux 客户端一键安装。
-- 支持通过中心 SSH 网关访问设备本机 SSHD。
-- 支持按 Host 路由的 HTTP/HTTPS 设备本地服务映射。
-- 支持全局注册 Token 首次接入。
-- 支持每台设备独立 Token 激活、轮换和禁用。
-- 设备注册时自动创建 SSH 映射。
-- 支持设备分组和动态设备类型默认值。
-- 支持 SSH 和 HTTP 映射访问策略。
-- 支持连接会话、事件、审计日志和保留策略清理。
-- 默认使用 SQLite，适合轻量私有化部署。
-- GitHub Release 自动构建服务端和客户端裸二进制。
+- 支持没有公网 IP 的设备通过反向隧道接入（QUIC 优先，支持加密 TCP TLS + 单连接 `yamux` 流多路复用自动降级与证书指纹固定）。
+- 支持 Linux 客户端一键安装及 `navmesh-client` / `rain` / `hipnames` 多组件分批 OTA 在线升级。
+- 支持通过中心 SSH 网关（HTTP CONNECT 代理模式）访问设备本机 SSHD。
+- 支持按 Host 路由的 HTTP/HTTPS 设备本地服务映射与自定义域名校验。
+- 支持按公网端口动态监听的 TCP 端口映射网关（支持热重载）。
+- 支持通过反向隧道实时流式查看设备 `systemd`（`journalctl`）服务日志。
+- 支持设备 4G/5G 信号、WiFi、延迟丢包与日流量遥测采集及 VPN 远程重启指令。
+- 支持全局注册 Token 首次接入与每台设备独立 Token 激活、轮换、禁用（敏感凭证支持静态 AES-256-GCM 加密）。
+- 支持设备分组、动态设备类型默认值及 SSH/HTTP/TCP 访问策略控制。
+- 支持 WebSocket 实时事件推送（一次性票据鉴权 + Origin 校验）及 SMTP 邮件告警通知中心。
+- 支持连接会话、事件、审计日志、慢查询指标监控和定时保留策略清理。
+- 默认使用 SQLite（WAL 模式 + 内存合并写 + 异步批量访问日志），适合轻量私有化部署。
+- GitHub Release 自动构建多平台服务端和客户端裸二进制。
 
 ## 工作原理
 
 ```text
 用户
   |
-  | SSH / HTTP
+  | SSH (HTTP CONNECT) / HTTP / TCP / Web Console
   v
-+---------------------+
-| NavMesh Server      |
-| - 管理 API           |
-| - SSH Gateway       |
-| - HTTP Gateway      |
-| - QUIC Tunnel       |
-+----------+----------+
-           |
-           | 反向隧道
-           v
-+---------------------+       本地 TCP       +------------------+
-| navmesh-client      | -------------------> | SSHD / Web 服务  |
-| 边缘设备侧           |                      | 127.0.0.1:22     |
-+---------------------+                      +------------------+
++--------------------------+
+| NavMesh Server           |
+| - 管理 API / WebSocket    |
+| - SSH Gateway (CONNECT)  |
+| - HTTP Mapping Gateway   |
+| - TCP Mapping Gateway    |
+| - QUIC / TLS-TCP Tunnel  |
++------------+-------------+
+             |
+             | 反向隧道 (QUIC TLS 1.3 / TCP TLS 1.2+ yamux)
+             v
++--------------------------+       本地 TCP       +----------------------+
+| navmesh-client           | -------------------> | SSHD / Web / TCP 服务 |
+| 边缘设备侧                |                      | 127.0.0.1:22 / 7090  |
++--------------------------+                      +----------------------+
 ```
 
 设备始终主动连接中心服务。用户侧不需要安装本地代理客户端。
@@ -60,9 +62,9 @@ https://test01.qx.navfirst.com -> 边缘设备 127.0.0.1:7090
 
 | 组件 | 说明 |
 | --- | --- |
-| `navmesh-server` | 管理 API、隧道服务、SSH 网关、HTTP 映射网关 |
-| `navmesh-client` | 设备侧客户端，负责保持反向隧道在线 |
-| SQLite | 默认本地数据库，保存设备、会话、映射、事件和审计日志 |
+| `navmesh-server` | 管理 API、QUIC/TCP-TLS 隧道服务、SSH 网关、HTTP/TCP 映射网关、事件 WebSocket 与邮件通知 |
+| `navmesh-client` | 设备侧客户端，负责反向隧道、实时日志流、系统/4G 遥测与 OTA 升级 |
+| SQLite | 默认本地数据库，保存设备、会话、映射、流量、事件、通知和审计日志 |
 | Caddy | 可选 HTTPS 前置网关，用于 HTTP 映射域名接入 |
 
 ## 快速开始
@@ -136,7 +138,18 @@ curl -fsSL https://navmesh.navfirst.com/api/downloads/install-client.sh | sudo s
 
 客户端可以不传 `sncode`、`alias`、`remark` 和 `type`。首次启动时会自动生成稳定的本地 `sncode`，并把设备状态保存到程序同级目录的 `navmesh-client.json`。
 
-客户端默认使用 `-transport auto`：优先尝试 QUIC，遇到 UDP/QUIC 不稳定的网络会自动降级到 TCP 隧道。TCP 隧道默认预建 `-dataChannels 32`，适合网页资源较多的 HTTP 映射；若设备数量很多且只用于少量 SSH，可按需降低该值。若设备所在网络会清理或拦截 UDP，可以显式追加 `-transport tcp`。
+客户端默认使用 `-transport auto`：优先尝试 QUIC（TLS 1.3），遇到 UDP/QUIC 不稳定的网络会自动降级到 **TLS 加密的 TCP 隧道**（`-tcpTLS=true`），并默认启用单连接 `yamux` 流多路复用（`-tcpMux=true`），只需 1 条 TCP-TLS 长连接即可并发承载多路 HTTP/SSH/日志流且不会受连接池耗尽限制；若对端为旧版服务端，会自动回退至 `-dataChannels 8` 兼容数据连接池（也可显式指定 `-tcpMux=false`）。若设备所在网络会拦截 UDP，可显式追加 `-transport tcp`。
+
+生产环境建议固定服务端隧道证书指纹（服务端启动日志及 `/api/tunnel/runtime-stats` 均会输出 `tlsFingerprint`）或配置私有 CA：
+
+```bash
+./navmesh-client \
+  -server navmesh.navfirst.com \
+  -api https://navmesh.navfirst.com \
+  -port 3008 \
+  -token xxxxxx \
+  -tlsCertPin <服务端输出的64位SHA-256指纹>
+```
 
 ## 设备激活流程
 
@@ -268,16 +281,25 @@ navmesh:
 
 | Key | 默认值 | 说明 |
 | --- | --- | --- |
-| `tunnel_listen` | `:3008` | QUIC 隧道监听地址 |
+| `tunnel_listen` | `:3008` | QUIC / TCP-TLS 隧道监听地址 |
+| `tunnel_tcp_allow_plaintext` | `false` | 是否允许未加密的旧版 TCP 隧道客户端接入（仅迁移过渡期按需开启） |
 | `ssh_enabled` | `true` | 是否启用 SSH 网关 |
-| `ssh_listen` | `:3010` | SSH 网关监听地址 |
+| `ssh_listen` | `:3010` | SSH 网关监听地址（HTTP CONNECT 模式） |
 | `http_mapping_enabled` | `true` | 是否启用 HTTP 映射网关 |
 | `http_listen` | `:3009` | HTTP 映射网关监听地址 |
-| `device_register_token` | `xxxxxx` | 设备首次注册 Token |
+| `tcp_mapping_enabled` | `true` | 是否启用 TCP 端口映射网关 |
+| `tcp_public_port_min` / `max` | `20000` / `29999` | TCP 映射允许监听的公网端口范围 |
+| `device_register_token` | 随机生成 | 设备首次注册 Token |
 | `device_heartbeat_timeout` | `180s` | 设备离线判定超时时间 |
 | `device_offline_event_delay` | `600s` | 设备离线后生成离线提醒事件的延迟 |
 | `client_upgrade_enabled` | `true` | 是否允许心跳下发客户端升级任务 |
 | `client_download_base` | 空 | 客户端二进制公开下载地址前缀 |
+
+可选安全配置项（`config.yaml` 中 `navmesh:` 节点）：
+
+- `secret-key`：静态凭证加密主密钥（用于加密存储设备 Token 与 SMTP 密码；未配置时自动在 `<data-dir>/.secret.key` 生成持久化密钥）。
+- `tunnel-cert-file` / `tunnel-key-file`：自定义隧道 TLS 证书和私钥路径（未配置时自动在 `<data-dir>/tls/` 生成持久化自签证书）。
+- `ws-allowed-origins`：逗号分隔的 WebSocket 额外允许 Origin 白名单（默认仅放行同源与本地回环开发代理）。
 
 生产环境请务必修改默认 JWT 密钥和设备注册 Token。
 
@@ -295,10 +317,17 @@ navmesh:
 | `GET /api/ssh-entrypoints/list` | SSH 入口地址列表 |
 | `GET /api/ssh-aliases/list` | SSH 别名列表 |
 | `GET /api/port-mappings/list` | HTTP 映射列表 |
+| `GET /api/tcp-mappings/list` | TCP 端口映射列表 |
 | `GET /api/custom-domains/list` | 自定义域名列表 |
+| `GET /api/devices/:guid/service-logs/stream` | 流式查看设备 `systemd` 服务日志 |
+| `POST /api/devices/:guid/vpn/restart` | 下发设备 VPN 重启指令 |
 | `GET /api/tunnel/connections` | 在线隧道连接 |
-| `GET /api/tunnel-sessions/list` | SSH/HTTP 会话列表 |
+| `GET /api/tunnel/runtime-stats` | 隧道、路由缓存、访问日志队列与数据库运行态诊断 |
+| `GET /api/tunnel-sessions/list` | SSH/HTTP/TCP 会话列表 |
+| `POST /api/events/ws-ticket` | 签发一次性 WebSocket 鉴权票据 |
+| `GET /api/events/ws` | WebSocket 实时事件流 |
 | `GET /api/events/list` | 事件列表 |
+| `GET /api/messages/*` | SMTP 配置、消息模板、接收人与发送记录管理 |
 | `GET /api/audit-logs/list` | 审计日志 |
 | `GET /api/settings/list` | 运行期配置 |
 | `GET /api/releases/list` | 客户端二进制列表 |
@@ -314,24 +343,28 @@ navmesh:
 
 ## SSH 路由说明
 
-SSH 协议没有类似 HTTP `Host` 或 HTTPS SNI 的目标域名信息。如果多个设备域名都解析到同一个 `IP:22`，网关无法知道用户输入的是哪个域名。
+SSH 协议本身不包含类似 HTTP `Host` 或 TLS SNI 的目标域名信息。当前 SSH 网关采用 **HTTP CONNECT 代理模式**（监听 `ssh_listen`，默认 `:3010`），仅允许连接到目标端口 `22`，并根据 `CONNECT <alias-or-domain>:22` 中的目标主机名查找已启用的 `SSHAlias` 路由到对应设备本机 SSHD。
 
-要支持这种简洁命令：
+运维侧可通过 OpenSSH `ProxyCommand` 透明直连（例如使用 `nc` / `ncat` / `connect`）：
 
 ```bash
-ssh root@test01.navfirst.com
+ssh -o "ProxyCommand=nc -X connect -x sshd.navfirst.com:3010 %h %p" root@test01.sshd.navfirst.com
 ```
 
-每个设备别名需要解析到可区分的 SSH 入口地址，推荐使用独立 IPv6：
+也可写入 `~/.ssh/config` 简化日常访问：
 
-```text
-test01.navfirst.com AAAA 2400:xxxx::1001
-test02.navfirst.com AAAA 2400:xxxx::1002
+```sshconfig
+Host *.sshd.navfirst.com
+  ProxyCommand nc -X connect -x sshd.navfirst.com:3010 %h %p
 ```
 
-网关会根据 TCP 连接的本地目标 IP 路由到对应设备。
+配置完成后即可直接使用：
 
-HTTP 映射没有这个限制，因为 HTTP 网关可以通过 `Host` 路由。
+```bash
+ssh root@test01.sshd.navfirst.com
+```
+
+HTTP 映射无需 `ProxyCommand`，由 HTTP 网关直接按请求 `Host` 头路由；TCP 映射通过 `tcpgateway` 为每条规则动态监听独立公网端口。
 
 ## HTTP 映射
 
@@ -355,17 +388,19 @@ test01.qx.navfirst.com -> test01 -> 127.0.0.1:7090
 ```text
 .
 ├── apis/                 # HTTP API 处理器
-├── cmd/navmesh-client/   # 设备侧客户端
-├── deploy/               # 部署示例和安装脚本
+├── cmd/navmesh-client/   # 设备侧客户端（CLI/隧道/遥测/信号探测/OTA升级）
+├── deploy/               # 部署示例与安装脚本（navmesh-client / rain / hipnames）
 ├── domains/              # 数据模型
-├── httpgateway/          # HTTP 映射网关
-├── inits/                # 应用初始化
-├── routers/              # API 路由
-├── services/             # 业务服务
-├── sshgateway/           # SSH TCP 网关
-├── tunnel/               # QUIC 隧道协议
-├── utils/                # 通用工具
-├── webs/                 # 静态 Web 资源
+├── httpgateway/          # HTTP 映射网关（无锁路由缓存 + 异步批量访问日志）
+├── inits/                # 应用初始化与后台任务编排
+├── internal/streambridge/# 双向流转发与空闲超时桥接
+├── routers/              # API 路由与鉴权中间件
+├── services/             # 业务服务（设备/Token/升级/通知/事件/策略/监控）
+├── sshgateway/           # SSH HTTP CONNECT 网关
+├── tcpgateway/           # 动态公网端口 TCP 映射网关
+├── tunnel/               # QUIC / TLS-TCP(yamux) 反向隧道协议与持久化 TLS 管理
+├── utils/                # 配置、通用工具与静态凭证加密
+├── webs/                 # 内嵌静态 Web 资源
 ├── config.yaml
 ├── makefile
 └── README.md
@@ -373,11 +408,12 @@ test01.qx.navfirst.com -> test01 -> 127.0.0.1:7090
 
 ## 安全建议
 
-- 生产环境请修改 `navmesh.device-register-token`。
-- 生产环境请修改 JWT 签名密钥。
-- 不要在缺少认证和网络限制的情况下暴露管理 API。
-- SSH 认证由目标设备 SSHD 透明处理。
-- NavMesh 不保存目标设备 SSH 密码。
+- 生产环境请修改 `navmesh.device-register-token` 与 `jwt.signing-key`（首次自动生成配置时已默认随机化）。
+- 为客户端配置 `-tlsCertPin`（服务端证书 SHA-256 指纹）或 `-tlsCA`，避免跳过证书校验。
+- 保持 `tunnel_tcp_allow_plaintext=false`，确保降级到 TCP 时仍强制使用 TLS 加密。
+- 妥善保管 `navmesh.secret-key` 或 `<data-dir>/.secret.key`，数据库中的设备 Token 与 SMTP 密码均依赖其加解密。
+- 不要在缺少认证和网络限制的情况下暴露管理 API；跨域部署前端时显式配置 `navmesh.ws-allowed-origins`。
+- SSH 认证由目标设备 SSHD 透明处理，NavMesh 不保存目标设备 SSH 密码。
 - 对外暴露 HTTP 映射时请使用 HTTPS。
 
 ## 贡献

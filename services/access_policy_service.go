@@ -3,6 +3,8 @@ package services
 import (
 	"errors"
 	"strings"
+	"sync"
+	"time"
 
 	"navmesh-go/domains"
 	"navmesh-go/utils"
@@ -11,6 +13,29 @@ import (
 	commonServices "github.com/wfu-work/nav-common-go-lib/services"
 	"gorm.io/gorm"
 )
+
+const accessPolicyCacheTTL = 30 * time.Second
+
+type cachedAccessPolicyList struct {
+	policies        []domains.AccessPolicy
+	hasGroupScoped  bool
+	expiresAt       time.Time
+}
+
+var accessPolicyCache struct {
+	sync.RWMutex
+	byDB map[*gorm.DB]cachedAccessPolicyList
+}
+
+func invalidateAccessPolicyCache(db *gorm.DB) {
+	accessPolicyCache.Lock()
+	if db == nil {
+		accessPolicyCache.byDB = nil
+	} else {
+		delete(accessPolicyCache.byDB, db)
+	}
+	accessPolicyCache.Unlock()
+}
 
 type AccessPolicyService struct {
 	commonServices.CrudService[domains.AccessPolicy]
@@ -80,6 +105,7 @@ func (s AccessPolicyService) Save(req SaveAccessPolicyRequest) (*domains.AccessP
 	if err := s.DB().Save(&row).Error; err != nil {
 		return nil, err
 	}
+	invalidateAccessPolicyCache(s.DB())
 	triggerHTTPRouteReload()
 	return &row, nil
 }
@@ -94,6 +120,7 @@ func (s AccessPolicyService) Disable(guid string) error {
 		"update_time": domains.NowMilli(),
 	}).Error
 	if err == nil {
+		invalidateAccessPolicyCache(s.DB())
 		triggerHTTPRouteReload()
 	}
 	return err
@@ -103,19 +130,19 @@ func (s AccessPolicyService) IsAllowed(deviceGuid, mappingGuid, protocol string)
 	protocol = strings.ToLower(strings.TrimSpace(protocol))
 	deviceGuid = strings.TrimSpace(deviceGuid)
 	mappingGuid = strings.TrimSpace(mappingGuid)
-	deviceContext := loadPolicyDeviceContext(s.DB(), deviceGuid)
-	var policies []domains.AccessPolicy
-	query := s.DB().Where("status = ?", int(domains.StatusEnabled))
-	if mappingGuid != "" {
-		query = query.Where("scope = ? OR (scope = ? AND target_id = ?) OR (scope = ? AND target_id IN ?) OR (scope = ? AND target_id = ?)", "global", "device", deviceGuid, "group", deviceContext.targets(), "mapping", mappingGuid)
-	} else {
-		query = query.Where("scope = ? OR (scope = ? AND target_id = ?) OR (scope = ? AND target_id IN ?)", "global", "device", deviceGuid, "group", deviceContext.targets())
-	}
-	if err := query.Find(&policies).Error; err != nil || len(policies) == 0 {
+	cached, ok := s.loadEnabledPolicies()
+	if !ok || len(cached.policies) == 0 {
 		return true
 	}
+	var deviceContext policyDeviceContext
+	if cached.hasGroupScoped && deviceGuid != "" {
+		deviceContext = loadPolicyDeviceContext(s.DB(), deviceGuid)
+	}
 	allowed := true
-	for _, policy := range policies {
+	for _, policy := range cached.policies {
+		if !policyAppliesToRequest(policy, deviceGuid, mappingGuid, deviceContext) {
+			continue
+		}
 		switch protocol {
 		case "ssh":
 			allowed = allowed && policy.AllowSSH
@@ -124,8 +151,64 @@ func (s AccessPolicyService) IsAllowed(deviceGuid, mappingGuid, protocol string)
 		case "tcp":
 			allowed = allowed && policy.AllowTCP
 		}
+		if !allowed {
+			return false
+		}
 	}
 	return allowed
+}
+
+func (s AccessPolicyService) loadEnabledPolicies() (cachedAccessPolicyList, bool) {
+	db := s.DB()
+	if db == nil {
+		return cachedAccessPolicyList{}, false
+	}
+	now := time.Now()
+	accessPolicyCache.RLock()
+	entry, ok := accessPolicyCache.byDB[db]
+	accessPolicyCache.RUnlock()
+	if ok && now.Before(entry.expiresAt) {
+		return entry, true
+	}
+	var policies []domains.AccessPolicy
+	if err := db.Where("status = ?", int(domains.StatusEnabled)).Find(&policies).Error; err != nil {
+		return cachedAccessPolicyList{}, false
+	}
+	hasGroup := false
+	for _, policy := range policies {
+		if strings.EqualFold(strings.TrimSpace(policy.Scope), "group") {
+			hasGroup = true
+			break
+		}
+	}
+	entry = cachedAccessPolicyList{
+		policies:       policies,
+		hasGroupScoped: hasGroup,
+		expiresAt:      now.Add(accessPolicyCacheTTL),
+	}
+	accessPolicyCache.Lock()
+	if accessPolicyCache.byDB == nil {
+		accessPolicyCache.byDB = make(map[*gorm.DB]cachedAccessPolicyList)
+	}
+	accessPolicyCache.byDB[db] = entry
+	accessPolicyCache.Unlock()
+	return entry, true
+}
+
+func policyAppliesToRequest(policy domains.AccessPolicy, deviceGuid, mappingGuid string, ctx policyDeviceContext) bool {
+	target := strings.TrimSpace(policy.TargetID)
+	switch strings.ToLower(strings.TrimSpace(policy.Scope)) {
+	case "global":
+		return true
+	case "device":
+		return deviceGuid != "" && target == deviceGuid
+	case "group":
+		return target != "" && (target == ctx.groupGuid || target == ctx.deviceType)
+	case "mapping":
+		return mappingGuid != "" && target == mappingGuid
+	default:
+		return false
+	}
 }
 
 type policyDeviceContext struct {

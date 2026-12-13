@@ -9,6 +9,11 @@ SERVER="navmesh.navfirst.com"
 API="https://navmesh.navfirst.com"
 PORT="3008"
 TOKEN="navfirst@2020"
+TLS_CERT_PIN=""
+TLS_CA=""
+TLS_SERVER_NAME=""
+TCP_TLS="true"
+TCP_MUX="true"
 EXTRA_ARGS=""
 DOWNLOAD_BASE=""
 
@@ -21,13 +26,18 @@ Usage:
 
 Options:
   --repo OWNER/REPO          GitHub repository, default wfu-work/navmesh-go
-  --version VERSION          Release tag, for example v0.0.2. Default latest
+  --version VERSION          Release tag, for example v0.0.8. Default latest
   --install-dir DIR          Install directory, default /opt/navmesh
   --service-name NAME        systemd service name, default navmesh-client
   --server HOST              NavMesh tunnel server, default navmesh.navfirst.com
   --api URL                  NavMesh API base URL, default https://navmesh.navfirst.com
   --port PORT                NavMesh tunnel UDP/TCP port, default 3008
   --token TOKEN              Bootstrap register token, default navfirst@2020
+  --tls-cert-pin SHA256      Pinned SHA-256 fingerprint of server tunnel certificate
+  --tls-ca PATH              Custom PEM CA certificate path for tunnel TLS verification
+  --tls-server-name HOST     Override TLS SNI / verification hostname
+  --tcp-tls true|false       Enable TLS for TCP fallback tunnel, default true
+  --tcp-mux true|false       Enable single-connection yamux multiplexing for TCP tunnel, default true
   --extra-args "ARGS"        Extra navmesh-client arguments
   --download-base URL        NavMesh downloads API base URL, or custom binary mirror/CDN
   -h, --help                 Show help
@@ -37,13 +47,15 @@ Example:
     --server navmesh.navfirst.com \
     --api https://navmesh.navfirst.com \
     --token navfirst@2020 \
-    --extra-args "-transport auto -dataChannels 32"
+    --tls-cert-pin <64-hex-sha256> \
+    --extra-args "-transport auto"
 
   curl -fsSL https://navmesh.navfirst.com/api/downloads/install-client.sh | sudo sh -s -- \
     --download-base https://navmesh.navfirst.com/api/downloads \
     --server navmesh.navfirst.com \
     --api https://navmesh.navfirst.com \
-    --token navfirst@2020
+    --token navfirst@2020 \
+    --tls-cert-pin <64-hex-sha256>
 EOF
 }
 
@@ -92,6 +104,26 @@ while [ "$#" -gt 0 ]; do
       ;;
     --token)
       TOKEN="${2:-}"
+      shift 2
+      ;;
+    --tls-cert-pin)
+      TLS_CERT_PIN="${2:-}"
+      shift 2
+      ;;
+    --tls-ca)
+      TLS_CA="${2:-}"
+      shift 2
+      ;;
+    --tls-server-name)
+      TLS_SERVER_NAME="${2:-}"
+      shift 2
+      ;;
+    --tcp-tls)
+      TCP_TLS="${2:-}"
+      shift 2
+      ;;
+    --tcp-mux)
+      TCP_MUX="${2:-}"
       shift 2
       ;;
     --extra-args)
@@ -186,6 +218,23 @@ fi
 install -m 0755 "${TMP_DIR}/navmesh-client" "${INSTALL_DIR}/navmesh-client"
 ln -sf "${INSTALL_DIR}/navmesh-client" /usr/local/bin/navmesh-client
 
+TLS_ARGS=""
+if [ -n "$TLS_CERT_PIN" ]; then
+  TLS_ARGS="${TLS_ARGS} -tlsCertPin ${TLS_CERT_PIN}"
+fi
+if [ -n "$TLS_CA" ]; then
+  TLS_ARGS="${TLS_ARGS} -tlsCA ${TLS_CA}"
+fi
+if [ -n "$TLS_SERVER_NAME" ]; then
+  TLS_ARGS="${TLS_ARGS} -tlsServerName ${TLS_SERVER_NAME}"
+fi
+if [ "$TCP_TLS" = "false" ] || [ "$TCP_TLS" = "0" ]; then
+  TLS_ARGS="${TLS_ARGS} -tcpTLS=false"
+fi
+if [ "$TCP_MUX" = "false" ] || [ "$TCP_MUX" = "0" ]; then
+  TLS_ARGS="${TLS_ARGS} -tcpMux=false"
+fi
+
 SERVICE_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
 log "Writing systemd service ${SERVICE_FILE}"
 cat > "$SERVICE_FILE" <<EOF
@@ -197,7 +246,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=${INSTALL_DIR}
-ExecStart=${INSTALL_DIR}/navmesh-client -server ${SERVER} -api ${API} -port ${PORT} -token ${TOKEN} ${EXTRA_ARGS}
+ExecStart=${INSTALL_DIR}/navmesh-client -server ${SERVER} -api ${API} -port ${PORT} -token ${TOKEN}${TLS_ARGS} ${EXTRA_ARGS}
 Restart=always
 RestartSec=5
 LimitNOFILE=65535

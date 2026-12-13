@@ -146,6 +146,13 @@ func (m DefaultConfigManager) MaterializeDefaultConfig(baseDir string) ([]byte, 
 		}
 		setConfigString(cfg, []string{"navmesh", "device-register-token"}, registerToken)
 	}
+	if value := configStringValue(cfg, []string{"navmesh", "secret-key"}); value == "" {
+		secretKey, err := randomConfigSecret(32)
+		if err != nil {
+			return nil, err
+		}
+		setConfigString(cfg, []string{"navmesh", "secret-key"}, secretKey)
+	}
 
 	return encodeYAMLNode(cfg)
 }

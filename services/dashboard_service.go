@@ -1,10 +1,15 @@
 package services
 
 import (
+	"sync"
 	"time"
 
 	"navmesh-go/domains"
+
+	"gorm.io/gorm"
 )
+
+const dashboardSummaryCacheTTL = 3 * time.Second
 
 type DashboardCountSummary struct {
 	Total  int64 `json:"total"`
@@ -26,8 +31,33 @@ type DashboardSummary struct {
 	TrafficDays    []DashboardTrafficDay `json:"trafficDays"`
 }
 
+type dashboardCacheEntry struct {
+	summary   DashboardSummary
+	expiresAt time.Time
+}
+
+var dashboardCache struct {
+	sync.Mutex
+	byDB map[*gorm.DB]dashboardCacheEntry
+}
+
+func cloneDashboardSummary(src DashboardSummary) *DashboardSummary {
+	copied := src
+	copied.TrafficDays = make([]DashboardTrafficDay, len(src.TrafficDays))
+	copy(copied.TrafficDays, src.TrafficDays)
+	return &copied
+}
+
 func (s DeviceService) Dashboard() (*DashboardSummary, error) {
 	db := s.DB()
+	now := time.Now()
+	dashboardCache.Lock()
+	if entry, ok := dashboardCache.byDB[db]; ok && now.Before(entry.expiresAt) {
+		dashboardCache.Unlock()
+		return cloneDashboardSummary(entry.summary), nil
+	}
+	dashboardCache.Unlock()
+
 	result := &DashboardSummary{TrafficDays: make([]DashboardTrafficDay, 0)}
 
 	if err := db.Model(&domains.Device{}).
@@ -63,5 +93,15 @@ func (s DeviceService) Dashboard() (*DashboardSummary, error) {
 		Scan(&result.TrafficDays).Error; err != nil {
 		return nil, err
 	}
+
+	dashboardCache.Lock()
+	if dashboardCache.byDB == nil {
+		dashboardCache.byDB = make(map[*gorm.DB]dashboardCacheEntry)
+	}
+	dashboardCache.byDB[db] = dashboardCacheEntry{
+		summary:   *cloneDashboardSummary(*result),
+		expiresAt: time.Now().Add(dashboardSummaryCacheTTL),
+	}
+	dashboardCache.Unlock()
 	return result, nil
 }

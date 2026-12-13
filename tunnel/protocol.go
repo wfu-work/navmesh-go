@@ -16,12 +16,14 @@ const (
 )
 
 const (
-	TransportQUIC = "quic"
-	TransportTCP  = "tcp"
+	TransportQUIC   = "quic"
+	TransportTCP    = "tcp"
+	TransportTCPMux = "tcp-mux"
 
 	RoleLegacy  = ""
 	RoleControl = "control"
 	RoleData    = "data"
+	RoleMux     = "mux"
 )
 
 type Frame struct {
